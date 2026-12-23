@@ -1,7 +1,7 @@
 #!/bin/sh
 # Copies the committed source (HEAD) into a checkout of the public repository and commits it there,
 # without the history and without the files marked export-ignore in .gitattributes. Look at it, then push:
-#   deploy/publish-source.sh ../article-library-public
+#   deploy/publish-source.sh ../article-library
 set -eu
 dest=$(cd "${1:?Give the folder with the checkout of the public repository}" && pwd)
 cd "$(dirname "$0")/.."

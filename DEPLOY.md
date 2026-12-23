@@ -36,22 +36,14 @@ The guide uses an Oracle Cloud *Always Free* ARM server, which is enough for doz
    sudo usermod -aG docker ubuntu && exit    # log in again so this takes effect
    ```
 
-6. Copy the code to the server. The repository is private, so first give the server a read-only deploy key:
+6. Copy the code to the server:
 
    ```sh
-   ssh-keygen -t ed25519 -N "" -C "articledb-server deploy key" -f ~/.ssh/id_ed25519_github
-   printf 'Host github.com\n  User git\n  IdentityFile ~/.ssh/id_ed25519_github\n  IdentitiesOnly yes\n' >> ~/.ssh/config
-   cat ~/.ssh/id_ed25519_github.pub   # add under the repository's Settings → Deploy keys, without write access
-   git clone -b main git@github.com:Ipes/article-database.git && cd article-database
+   git clone https://github.com/Ipes/article-library.git && cd article-library
    git config pull.ff only
    ```
 
-   Without a repository, from your Mac (in the project folder):
-
-   ```sh
-   rsync -a --delete --exclude .venv --exclude data --exclude .git --exclude .env \
-     -e "ssh -i ~/.ssh/id_ed25519_articledb" ./ ubuntu@<server-ip>:article-database/
-   ```
+   If you change the code, clone your own repository instead (for a private one, give the server a read-only deploy key).
 
 ## 2. The address (Cloudflare Tunnel)
 
@@ -84,7 +76,7 @@ What gets backed up:
 
 ## 4. Start
 
-On the server, in `article-database/`:
+On the server, in `article-library/`:
 
 ```sh
 cp .env.example .env && chmod 600 .env
@@ -115,7 +107,7 @@ uv run articledb backup /tmp/move/data
 rsync -a --include '*/' --include '*.pdf' --exclude '*' data/users/ /tmp/move/data/users/
 rsync -a -e "ssh -i ~/.ssh/id_ed25519_articledb" /tmp/move/data/ ubuntu@<server-ip>:import/
 
-# on the server, in article-database/
+# on the server, in article-library/
 docker compose run --rm --no-deps -v $HOME/import:/import:ro backup sh -c 'cp -a /import/. /data/'
 docker compose up -d && rm -rf ~/import
 ```
@@ -152,7 +144,7 @@ Uploading works for any number of PDFs, but the server indexes about 100 an hour
 
 ## Day-to-day
 
-| Task | Command (on the server, in `article-database/`) |
+| Task | Command (on the server, in `article-library/`) |
 | --- | --- |
 | Update to a new version | On the Mac, test in the server's image first (its SQLite is older than the Mac's): `docker build -t articledb . && deploy/test-in-image.sh`. Then merge into `main` and push, and on the server `git pull && docker compose up -d --build` |
 | See what's happening | `docker compose logs -f app` (or `tunnel`, `backup`, `ollama`) |
