@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Article</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='5' y='3' width='22' height='26' rx='3' fill='%232c5bd6'/%3E%3Crect x='9' y='9' width='14' height='2.5' rx='1' fill='white'/%3E%3Crect x='9' y='14' width='14' height='2.5' rx='1' fill='%23ffd200'/%3E%3Crect x='9' y='19' width='10' height='2.5' rx='1' fill='white'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/static/app.css">
+  <script>try{var t=localStorage.getItem("theme");if(t==="light"||t==="dark")document.documentElement.dataset.theme=t}catch(e){}</script>
+</head>
+<body class="viewer">
+  <header class="topbar" id="topbar">
+    <a class="brand" href="/" id="back">← Library</a>
+    <a class="shared-label" id="shared-label" hidden></a>
+    <div class="doc-title" id="doc-title"></div>
+    <form id="search-form" class="search" role="search">
+      <input id="q" type="search" autocomplete="off" placeholder="Search in this article  ( / )">
+      <div class="match-nav" id="match-nav" hidden>
+        <span id="match-count" aria-live="polite"></span>
+        <button type="button" id="match-prev" title="Previous match (Shift+Enter)" aria-label="Previous match">‹</button>
+        <button type="button" id="match-next" title="Next match (Enter)" aria-label="Next match">›</button>
+      </div>
+    </form>
+    <div class="zoom">
+      <button class="btn small ghost" id="zoom-out" title="Zoom out">−</button>
+      <span id="zoom-level">100%</span>
+      <button class="btn small ghost" id="zoom-in" title="Zoom in">+</button>
+    </div>
+    <div class="bar-actions">
+      <button class="icon-btn" id="page-colors" type="button" hidden>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M6 2.5h8.5L19 7v14.5H6Z"/><path d="M14.5 2.5V7H19" /><path d="M6 12.5 19 21.5V7l-4.5-4.5H6Z" fill="currentColor" opacity=".35"/></svg>
+      </button>
+      <a class="icon-btn" id="download" title="Download PDF" aria-label="Download PDF">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg>
+      </a>
+      <button class="icon-btn" id="theme-toggle" type="button"></button>
+      <button class="icon-btn" id="panel-toggle" type="button" title="Show matches, notes and info" aria-label="Show side panel">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></svg>
+      </button>
+      <button class="icon-btn" id="reader-toggle" type="button" title="Reader mode — full screen (F)" aria-label="Enter reader mode">
+        <svg class="enter" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>
+        <svg class="exit" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true" style="display:none"><path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"/></svg>
+      </button>
+    </div>
+  </header>
+  <div id="banner" class="banner" hidden></div>
+
+  <div class="viewer-layout">
+    <main id="pages" class="pages" tabindex="-1"></main>
+    <aside class="sidebar">
+      <nav class="tabs">
+        <div class="tab-list" role="tablist" aria-label="Article panel">
+          <button data-tab="matches" class="active" role="tab" id="tabbtn-matches" aria-controls="tab-matches" aria-selected="true">Matches<span class="n" id="n-matches"></span></button>
+          <button data-tab="notes" role="tab" id="tabbtn-notes" aria-controls="tab-notes" aria-selected="false" tabindex="-1">Notes<span class="n" id="n-notes"></span></button>
+          <button data-tab="info" role="tab" id="tabbtn-info" aria-controls="tab-info" aria-selected="false" tabindex="-1">Info</button>
+        </div>
+        <button id="panel-close" type="button" title="Close panel" aria-label="Close panel">×</button>
+      </nav>
+      <section class="tab-panel" id="tab-matches" role="tabpanel" aria-labelledby="tabbtn-matches"></section>
+      <section class="tab-panel" id="tab-notes" role="tabpanel" aria-labelledby="tabbtn-notes" hidden>
+        <div class="panel-section">
+          <h3 id="notes-title">Article notes <span class="save-state" id="notes-state"></span></h3>
+          <div class="notice notes-conflict" id="notes-conflict" role="alert" hidden>
+            <p><b>These notes were changed elsewhere</b> (another tab or device, or Claude) since you opened them.
+              Your text is in the box; theirs is:</p>
+            <pre></pre>
+            <div class="row">
+              <button class="btn small primary" type="button" data-keep="both">Keep both</button>
+              <button class="btn small" type="button" data-keep="mine">Keep mine</button>
+              <button class="btn small" type="button" data-keep="theirs">Use theirs</button>
+            </div>
+          </div>
+          <textarea id="notes" class="textarea" rows="7" placeholder="Your notes on this article (searchable, and visible to Claude)"></textarea>
+          <div id="member-notes" class="member-notes" hidden></div>
+        </div>
+        <div class="panel-section">
+          <h3>Highlights &amp; annotations</h3>
+          <p class="hint" id="ann-hint">Select text in the PDF and click “Highlight” to mark it, or “Annotate” to attach a note to it.</p>
+          <div id="annotations"></div>
+        </div>
+      </section>
+      <section class="tab-panel" id="tab-info" role="tabpanel" aria-labelledby="tabbtn-info" hidden>
+        <div class="panel-section">
+          <h3>Cite</h3>
+          <div class="cite-row">
+            <select id="cite-style" aria-label="Citation style"></select>
+            <button class="btn small primary" id="cite-copy" type="button">Copy</button>
+          </div>
+          <pre id="cite-text" class="cite-text" tabindex="0"></pre>
+          <p class="hint cite-source" id="cite-source"></p>
+        </div>
+        <form id="meta-form" class="panel-section">
+          <h3>Details</h3>
+          <div class="field"><label for="m-title">Title</label><input id="m-title" class="input"></div>
+          <div class="field"><label for="m-authors">Authors (one per line)</label><textarea id="m-authors" class="textarea" rows="3"></textarea></div>
+          <div class="field" style="display:grid;grid-template-columns:90px 1fr;gap:8px">
+            <div><label for="m-year">Year</label><input id="m-year" class="input" inputmode="numeric"></div>
+            <div><label for="m-journal">Journal / venue</label><input id="m-journal" class="input"></div>
+          </div>
+          <div class="field"><label for="m-doi">DOI</label><input id="m-doi" class="input"></div>
+          <div class="field"><label for="m-tags">Tags (comma separated)</label><input id="m-tags" class="input"></div>
+          <button class="btn primary small" type="submit">Save details</button>
+          <span class="save-state" id="meta-state"></span>
+        </form>
+        <div class="panel-section">
+          <h3>Outline</h3>
+          <div id="outline" class="outline"></div>
+        </div>
+        <div class="panel-section">
+          <h3>File</h3>
+          <p class="hint" id="file-info"></p>
+          <a class="btn small" id="file-download">Download PDF</a>
+          <button class="btn small" id="reindex">Re-index</button>
+          <button class="btn small danger" id="delete">Move to trash</button>
+        </div>
+      </section>
+    </aside>
+  </div>
+
+  <div id="select-actions" class="select-actions" hidden>
+    <button id="highlight-btn" class="btn small hil-btn" title="Highlight (H)">Highlight</button>
+    <button id="annotate-btn" class="btn primary small">✎ Annotate</button>
+  </div>
+  <div id="popover" class="popover" hidden>
+    <div class="quote" id="pop-quote"></div>
+    <div class="pop-who" id="pop-who" hidden></div>
+    <textarea id="pop-note" class="textarea" rows="4" placeholder="Your note (optional)"></textarea>
+    <div class="row">
+      <button class="btn small danger ghost" id="pop-delete" hidden>Delete</button>
+      <span class="grow"></span>
+      <span class="kbd-hint">⌘↵ to save</span>
+      <button class="btn small" id="pop-cancel">Cancel</button>
+      <button class="btn small primary" id="pop-save">Save</button>
+    </div>
+  </div>
+
+  <script type="module" src="/static/viewer.js"></script>
+</body>
+</html>

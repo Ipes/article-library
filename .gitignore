@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+
+# Your library (PDFs + database) — back this up separately
+data/
+
+# Server settings with secrets (see .env.example)
+.env
+
+.DS_Store
+build/
+dist/
+*.egg-info
+
+# Training videos: downloads, recordings and finished videos (make them with training/make_videos.py)
+training/.cache/
+training/out/

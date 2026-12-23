@@ -1,0 +1,13 @@
+.git
+.env
+.venv
+data
+tests
+**/__pycache__
+.pytest_cache
+.ruff_cache
+dist
+build
+training
+private
+docs

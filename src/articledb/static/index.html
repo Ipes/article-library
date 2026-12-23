@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Article Library</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='5' y='3' width='22' height='26' rx='3' fill='%232c5bd6'/%3E%3Crect x='9' y='9' width='14' height='2.5' rx='1' fill='white'/%3E%3Crect x='9' y='14' width='14' height='2.5' rx='1' fill='%23ffd200'/%3E%3Crect x='9' y='19' width='10' height='2.5' rx='1' fill='white'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/static/app.css">
+  <script>try{var t=localStorage.getItem("theme");if(t==="light"||t==="dark")document.documentElement.dataset.theme=t}catch(e){}</script>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/">Article Library</a>
+    <select id="library-switch" class="library-switch" aria-label="Library: your own, or a shared project" hidden></select>
+    <form id="search-form" class="search" role="search">
+      <input id="q" type="search" name="q" autocomplete="off"
+             placeholder='Search your articles — ask a question, or use "exact phrases"'>
+    </form>
+    <span id="status" class="status"></span>
+    <div class="bar-actions">
+      <button class="icon-btn" id="theme-toggle" type="button"></button>
+      <a class="btn small ghost" id="account-link" href="/account" title="Your account" hidden></a>
+    </div>
+  </header>
+
+  <main class="container library-page">
+    <section id="library-view" class="library-layout">
+      <aside class="folder-pane" id="folder-pane" aria-label="Folders">
+        <div class="pane-head">
+          <span class="pane-title">Folders</span>
+          <button class="folder-toggle" id="folder-toggle" type="button" aria-expanded="false" aria-controls="folder-tree">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>
+            <span id="folder-toggle-label">All articles</span>
+            <svg class="chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+          </button>
+          <button class="icon-btn small" id="new-folder" type="button" title="New folder" aria-label="New folder">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+          </button>
+        </div>
+        <div id="folder-tree" class="folder-tree"></div>
+        <nav class="library-links" aria-label="This library">
+          <a id="history-link" href="/history">History &amp; undo</a>
+          <a id="trash-link" href="/trash">Trash</a>
+        </nav>
+      </aside>
+      <div class="library-main">
+      <div class="folder-head">
+        <h2 id="folder-title">All articles</h2>
+        <label class="check" id="with-sub-label" hidden><input type="checkbox" id="with-sub"> Include subfolders</label>
+      </div>
+      <div class="toolbar">
+        <input id="filter" class="input" type="search" placeholder="Filter by title, author, year, tag…">
+        <select id="tag-filter"><option value="">All tags</option></select>
+        <select id="sort">
+          <option value="added">Recently added</option>
+          <option value="year">Year (newest)</option>
+          <option value="title">Title</option>
+          <option value="author">First author</option>
+        </select>
+        <span class="spacer"></span>
+        <span id="count" class="count"></span>
+        <button class="btn" id="add-web" type="button" hidden>Add web page</button>
+        <label class="btn primary">Add PDFs<input id="file-input" type="file" accept="application/pdf,.pdf" multiple hidden></label>
+      </div>
+      <form id="web-form" class="web-form" hidden>
+        <input id="web-url" class="input" type="url" required autocomplete="off"
+               placeholder="Address of the web page, e.g. https://…" aria-label="Address of the web page">
+        <button class="btn primary small" type="submit">Save page</button>
+        <button class="btn small ghost" type="button" id="web-cancel">Cancel</button>
+      </form>
+      <div id="dup-notice" class="notice dup" hidden></div>
+      <div id="bulk-bar" class="bulk-bar" hidden>
+        <label class="check"><input type="checkbox" id="select-all"> <span id="select-label">Select all</span></label>
+        <span id="bulk-actions" class="bulk-actions" hidden>
+          <select id="move-to" aria-label="Move the selected articles to a folder"></select>
+          <select id="add-to" aria-label="Add the selected articles to a folder as well"></select>
+          <button class="btn small ghost" id="remove-from" type="button" hidden></button>
+          <button class="btn small ghost" id="copy-selected" type="button" hidden>Copy to…</button>
+          <button class="btn small ghost" id="clear-selection" type="button">Clear selection</button>
+        </span>
+      </div>
+      <div id="article-list" class="article-list"></div>
+      <button id="show-more" class="btn show-more" type="button" hidden></button>
+      <div id="folder-empty" class="empty small" hidden></div>
+      <datalist id="all-tags"></datalist>
+      <div id="empty" class="empty" hidden>
+        <strong>Your library is empty</strong>
+        Drop PDF files anywhere on this page, or use “Add PDFs”.
+      </div>
+      </div>
+    </section>
+
+    <section id="results-view" hidden>
+      <div class="results-head">
+        <h2 id="results-title"></h2>
+        <div class="legend"><span class="l-kw">keyword</span><span class="l-sem">semantic</span><span class="l-ann">your notes</span></div>
+        <span class="spacer"></span>
+        <a href="/" id="back-to-library">← Back to library</a>
+      </div>
+      <div id="results-notice" class="notice" hidden></div>
+      <div id="results"></div>
+    </section>
+    <!--footer-->
+  </main>
+
+  <div id="upload-panel" class="upload-panel" hidden aria-live="polite">
+    <div class="upload-head">
+      <span id="upload-label" class="upload-label"></span>
+      <span id="upload-bytes" class="upload-bytes"></span>
+      <button class="btn small ghost" id="upload-cancel" type="button">Stop</button>
+      <button class="btn small ghost" id="upload-dismiss" type="button">Close</button>
+    </div>
+    <div id="upload-bar" class="upload-bar" role="progressbar" aria-label="Upload progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+      <div id="upload-fill" class="upload-fill"></div>
+    </div>
+    <ul id="upload-problems" class="upload-problems" hidden></ul>
+  </div>
+  <dialog id="copy-dialog" class="dialog" aria-labelledby="copy-title">
+    <h3 id="copy-title">Copy to another library</h3>
+    <p id="copy-what"></p>
+    <ul id="copy-titles" class="copy-titles"></ul>
+    <label class="field">Copy into
+      <select id="copy-target"></select>
+    </label>
+    <p id="copy-audience" class="notice"></p>
+    <label class="check"><input type="checkbox" id="copy-notes"> Also copy my highlights and notes</label>
+    <p class="hint">The copies are separate: changing them doesn't change the originals. Folders come along,
+      and articles already there are filed, not copied twice. In a project, everyone sees the articles and
+      your highlights and notes.</p>
+    <div class="dialog-actions">
+      <button class="btn" type="button" id="copy-cancel">Cancel</button>
+      <button class="btn primary" type="button" id="copy-go">Copy</button>
+    </div>
+  </dialog>
+  <div id="drop-overlay" class="drop-overlay" hidden>Drop PDFs to add them to your library</div>
+  <script type="module" src="/static/library.js"></script>
+</body>
+</html>
