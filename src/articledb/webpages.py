@@ -72,8 +72,10 @@ img { margin: 4pt 0 2pt 0; }
 .caption { font-size: 9pt; color: #555; margin-bottom: 9pt; }
 blockquote { margin: 6pt 0 8pt 12pt; color: #333; }
 pre, code { font-family: monospace; font-size: 9pt; }
+pre { white-space: pre-wrap; }
 table { font-size: 9pt; }
 td, th { padding: 1pt 4pt; }
+table.small, table.small code { font-size: 7pt; }
 """
 
 # Images from these hosts are ads or trackers, never part of an article.
@@ -305,6 +307,26 @@ def _meta_doi(raw: str) -> str | None:
     return m.group(1) if m else None
 
 
+def _inline_code(body: str, prepared: str) -> str:
+    """Trafilatura writes all code as <pre>, also a word of code within a sentence, which would put
+    every such word on a line of its own. Make it <code> again, except where the page itself has a
+    code block with that text."""
+    try:
+        doc = lxml.etree.fromstring(body)  # as XML: an HTML parser ends a <p> at the <pre> inside it
+        source = lxml.html.document_fromstring(prepared)
+    except (lxml.etree.LxmlError, ValueError):
+        return body
+    blocks = {" ".join(pre.text_content().split()) for pre in source.iter("pre")}
+    for pre in doc.iter("pre"):
+        text = pre.text or ""
+        in_cell = any(True for _ in pre.iterancestors("td", "th"))
+        if len(pre) or "\n" in text.strip() or pre.getparent() is None or pre.getparent().tag == "pre":
+            continue
+        if in_cell or " ".join(text.split()) not in blocks:
+            pre.tag = "code"
+    return lxml.etree.tostring(doc, encoding="unicode", method="html")
+
+
 def extract(raw: bytes | str, url: str) -> Page:
     """The article in a web page: its text, headings, lists, tables and images, without the rest."""
     prepared = _prepare(raw, url)
@@ -315,6 +337,7 @@ def extract(raw: bytes | str, url: str) -> Page:
     )
     if not body:
         raise ValueError("No article text found on this page")
+    body = _inline_code(body, prepared)
     title = (meta.title if meta else None) or urlsplit(url).hostname or url
     authors = [a.strip() for a in re.split(r";", meta.author or "") if a.strip()] if meta else []
     return Page(
@@ -491,16 +514,9 @@ def _outline_levels(toc: list[list]) -> list[list]:
     return out
 
 
-def render_pdf(page: Page, body_html: str, images: Path, saved: str) -> bytes:
-    """Lay out the cleaned article as a PDF. Its headings become the PDF outline, which the
-    parser turns into the article's sections."""
-    byline, source = _byline(page, saved)
-    html = (f"<h1>{htmllib.escape(page.title)}</h1>"
-            + (f'<p class="byline">{byline}</p>' if byline else "")
-            + f'<p class="source">{source}</p>'
-            + _demote_long_headings(_first_h1(body_html, page.title)))
-    html = EMOJI.sub("", html)
-    images.mkdir(parents=True, exist_ok=True)
+def _lay_out(html: str, images: Path) -> tuple[bytes, list[list]] | None:
+    """The HTML as a PDF, with its headings as [level, text, page number]; None if it ran past
+    MAX_PDF_PAGES, which happens when something in it doesn't fit on a page."""
     story = pymupdf.Story(html=html, user_css=CSS, archive=pymupdf.Archive(str(images)))
     headings: list[list] = []
     page_no = 0
@@ -514,7 +530,7 @@ def render_pdf(page: Page, body_html: str, images: Path, saved: str) -> bytes:
     more = True
     while more:
         if page_no >= MAX_PDF_PAGES:
-            raise ValueError(f"This page could not be laid out as a PDF (it ran past {MAX_PDF_PAGES} pages)")
+            return None
         device = writer.begin_page(pymupdf.Rect(0, 0, PAGE_W, PAGE_H))
         more, _ = story.place(pymupdf.Rect(MARGIN, MARGIN, PAGE_W - MARGIN, PAGE_H - MARGIN))
         story.element_positions(heading, {})
@@ -522,8 +538,79 @@ def render_pdf(page: Page, body_html: str, images: Path, saved: str) -> bytes:
         writer.end_page()
         page_no += 1
     writer.close()
+    return buf.getvalue(), headings
 
-    doc = pymupdf.open("pdf", buf.getvalue())
+
+def _table_fits(table, images: Path) -> bool:
+    """Whether a table can be laid out with all of it on the page. MuPDF lets a table that is too wide
+    run off the page, and can't split a row over two pages: a row taller than a page never gets placed."""
+    html = lxml.html.tostring(table, encoding="unicode", with_tail=False)
+    story = pymupdf.Story(html=html, user_css=CSS, archive=pymupdf.Archive(str(images)))
+    device = pymupdf.DocumentWriter(io.BytesIO()).begin_page(pymupdf.Rect(0, 0, PAGE_W, PAGE_H))
+    for _ in range(MAX_PDF_PAGES):
+        more, filled = story.place(pymupdf.Rect(MARGIN, MARGIN, PAGE_W - MARGIN, PAGE_H - MARGIN))
+        if pymupdf.Rect(filled).x1 > PAGE_W - MARGIN + 1:
+            return False
+        if not more:
+            return True
+        story.draw(device)
+    return False
+
+
+def _fit_tables(html: str, images: Path) -> str:
+    """Make every table fit on the page: in smaller print if that is enough, and otherwise written
+    out as text, row by row, each cell after the header of its column."""
+    if "<table" not in html:
+        return html
+    doc = lxml.html.document_fromstring(html)
+    for table in doc.xpath("//table[not(ancestor::table)]"):
+        if _table_fits(table, images):
+            continue
+        table.set("class", "small")
+        if _table_fits(table, images):
+            continue
+        rows = [[cell for cell in row if cell.tag in ("td", "th")]
+                for row in table.iter("tr") if next(row.iterancestors("table")) is table]
+        rows = [row for row in rows if row]
+        headers = []
+        if len(rows) > 1 and all(cell.tag == "th" for cell in rows[0]):
+            headers = [" ".join(cell.text_content().split()) for cell in rows.pop(0)]
+        flat = lxml.html.Element("div")
+        for row in rows:
+            for i, cell in enumerate(row):
+                if not cell.text_content().strip() and cell.find(".//img") is None:
+                    continue
+                if i < len(headers) and headers[i]:
+                    label = lxml.html.Element("b")
+                    label.text, label.tail = f"{headers[i]}:", f" {cell.text or ''}"
+                    cell.text = None
+                    cell.insert(0, label)
+                cell.tag, cell.tail = "div", None
+                cell.attrib.clear()
+                flat.append(cell)
+            if len(flat):
+                flat[-1].set("style", "margin-bottom:9pt")  # a gap between the rows
+        flat.tail = table.tail
+        table.getparent().replace(table, flat)
+    return "".join(lxml.html.tostring(child, encoding="unicode") for child in doc.body)
+
+
+def render_pdf(page: Page, body_html: str, images: Path, saved: str) -> bytes:
+    """Lay out the cleaned article as a PDF. Its headings become the PDF outline, which the
+    parser turns into the article's sections."""
+    byline, source = _byline(page, saved)
+    html = (f"<h1>{htmllib.escape(page.title)}</h1>"
+            + (f'<p class="byline">{byline}</p>' if byline else "")
+            + f'<p class="source">{source}</p>'
+            + _demote_long_headings(_first_h1(body_html, page.title)))
+    html = EMOJI.sub("", html)
+    images.mkdir(parents=True, exist_ok=True)
+    laid_out = _lay_out(_fit_tables(html, images), images)
+    if laid_out is None:
+        raise ValueError(f"This page could not be laid out as a PDF (it ran past {MAX_PDF_PAGES} pages)")
+    pdf, headings = laid_out
+
+    doc = pymupdf.open("pdf", pdf)
     toc = headings[1:]  # the first one is the title
     if toc:
         doc.set_toc(_outline_levels(toc))

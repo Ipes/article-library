@@ -558,3 +558,54 @@ def test_the_bookmarklet_window(data_dir, fake_ai, monkeypatch):
     conn.close()
     code = __import__("articledb.capture", fromlist=["bookmarklet"]).bookmarklet()
     assert code.startswith("javascript:") and "%" not in code and json.dumps(config.PUBLIC_URL) in code
+
+
+def test_code_in_a_sentence_stays_in_the_sentence():
+    raw = """<html><body><article><h1>Tool</h1>
+      <p>Start the server with <code>--no-grammar</code> when the model should answer freely, as explained below.</p>
+      <p>This second paragraph is only here so that there is enough text on the page to count as an article.</p>
+      <div class="highlight"><pre>git clone tool\ncd tool</pre></div><pre><code>make all</code></pre>
+      <table><tr><th>Option</th><th>Meaning</th></tr>
+      <tr><td><code>-v</code></td><td>says <code>more</code> or <code>less</code></td></tr></table>
+      </article></body></html>"""
+    body = webpages.extract(raw, URL).body
+    assert "with <code>--no-grammar</code> when" in body
+    assert "says <code>more</code> or <code>less</code>" in body
+    assert "<pre>git clone tool\ncd tool</pre>" in body and "<pre>make all</pre>" in body
+
+
+def test_table_row_taller_than_a_page(tmp_path, monkeypatch):
+    monkeypatch.setattr(webpages, "MAX_PDF_PAGES", 60)
+    small = "<table><tr><th>Size</th></tr><tr><td>small</td></tr></table>"
+    tall = ("<table><tr><th>Tier</th><th>Status</th></tr>"
+            f"<tr><td>Spark</td><td>{'passed ' * 1500}<code>lastword</code></td></tr></table>")
+    page = webpages.Page(url=URL, title="Receipts")
+    body = f"<h2>First</h2>{small}<h2>Second</h2>{tall}<h2>Third</h2><p>The end.</p>"
+    flat = webpages._fit_tables(body, tmp_path)
+    assert flat.count("<table>") == 1 and "<b>Status:</b>" in flat  # the small table stays a table
+    doc = pymupdf.open("pdf", webpages.render_pdf(page, body, tmp_path, "2026-12-24"))
+    text = "".join(p.get_text() for p in doc)
+    assert text.count("passed") == 1500 and "lastword" in text and "The end." in text
+    assert [h[1] for h in doc.get_toc()] == ["First", "Second", "Third"]
+
+
+def test_wide_table_keeps_all_its_columns(tmp_path):
+    def table(columns):
+        return ("<table><tr>" + "".join(f"<th>Benchmark{i}</th>" for i in range(columns)) + "</tr><tr>"
+                + "".join(f"<td>score{i}</td>" for i in range(columns)) + "</tr></table>")
+    page = webpages.Page(url=URL, title="Scores")
+    assert 'class="small"' in webpages._fit_tables(table(6), tmp_path)  # smaller print is enough
+    assert "<table" not in webpages._fit_tables(table(12), tmp_path)
+    for columns in (3, 6, 12):
+        doc = pymupdf.open("pdf", webpages.render_pdf(page, table(columns), tmp_path, "2026-12-24"))
+        text = "".join(p.get_text() for p in doc)
+        assert all(f"Benchmark{i}" in text and f"score{i}" in text for i in range(columns))
+
+
+def test_long_line_of_code_wraps(tmp_path):
+    page = webpages.Page(url=URL, title="Install")
+    body = f"<pre>first line\n  download {'--option value ' * 12}--last\nend</pre>"
+    doc = pymupdf.open("pdf", webpages.render_pdf(page, body, tmp_path, "2026-12-24"))
+    text = doc[0].get_text()
+    joined = re.sub(r"\s", "", text)  # where the lines break depends on the fonts
+    assert joined.count("--optionvalue") == 12 and "--last" in joined and "first line\n" in text
