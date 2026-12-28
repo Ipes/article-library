@@ -609,3 +609,29 @@ def test_long_line_of_code_wraps(tmp_path):
     text = doc[0].get_text()
     joined = re.sub(r"\s", "", text)  # where the lines break depends on the fonts
     assert joined.count("--optionvalue") == 12 and "--last" in joined and "first line\n" in text
+
+
+KOREAN = "제 서버도 직접 점검해 봤습니다. 반대로 클라우드 서버에서도 집 컴퓨터에 연결할 수 있었습니다. " * 6
+
+
+def _foreign(meta="", text=KOREAN):
+    return f"<html><head>{meta}<title>Note</title></head><body><article><p>{text}</p></article></body></html>"
+
+
+@pytest.mark.parametrize("meta", ["", '<meta charset="euc-kr">', '<?xml version="1.0" encoding="euc-kr"?>'])
+def test_browser_pages_are_read_as_utf8_whatever_they_declare(meta, tmp_path):
+    page = webpages.extract(_foreign(meta).encode(), URL)  # stored as UTF-8; X declares nothing
+    assert "직접 점검해" in page.body
+    pdf = tmp_path / "page.pdf"
+    pdf.write_bytes(webpages.render_pdf(page, page.body, tmp_path / "img", "2026-12-27"))
+    with pymupdf.open(pdf) as doc:
+        assert "클라우드" in doc[0].get_text().replace("\n", "")
+
+
+def test_fetched_pages_in_other_encodings():
+    declared = _foreign('<meta charset="euc-kr">').encode("euc-kr")
+    assert "직접 점검해" in webpages.extract(declared, URL).body
+    assert "직접 점검해" in webpages._decode(_foreign().encode("euc-kr"), "text/html; charset=euc-kr")
+    assert "직접 점검해" in webpages._decode(_foreign().encode("utf-16"))
+    assert "café “à la”" in webpages._decode(_foreign(text="café “à la”").encode("cp1252"), "text/html; charset=ISO-8859-1")
+    assert "직접" in webpages._decode(_foreign().encode() + b"\xff", "text/html; charset=utf-8")

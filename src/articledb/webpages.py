@@ -262,13 +262,40 @@ def _srcset_best(srcset: str) -> str | None:
     return best
 
 
+def _decode(raw: bytes, content_type: str = "") -> str:
+    """A page's bytes as text. UTF-8 goes first, whatever the page declares: a page sent by the browser is
+    always stored as UTF-8, while its own <meta charset> may be missing (X) or name the encoding it had on
+    the web. Text in another encoding is practically never valid UTF-8 by accident."""
+    try:
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        pass
+    declared = [m.group(1) for m in [re.search(r"charset=[\"']?([\w.:-]+)", content_type, re.IGNORECASE)] if m]
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        declared.insert(0, "utf-16")
+    if m := re.search(rb"(?:charset|encoding)\s*=\s*[\"']?([\w.:-]+)", raw[:5000], re.IGNORECASE):
+        declared.append(m.group(1).decode("ascii", "replace"))
+    for name in declared:
+        if name.lower() in ("utf-8", "utf8"):  # with a few broken characters in it
+            return raw.decode("utf-8", "replace")
+        if name.lower() in ("iso-8859-1", "latin-1", "latin1", "us-ascii"):  # browsers read these as cp1252
+            break
+        try:
+            return raw.decode(name, "replace")
+        except (LookupError, ValueError):
+            continue
+    return raw.decode("cp1252", "replace")
+
+
 def _prepare(raw: bytes | str, url: str) -> str:
     """Fix up the page before extraction: resolve lazy-loaded and responsive images to one real,
     absolute, largest-available address, and take images out of <noscript>."""
-    try:
-        doc = lxml.html.document_fromstring(raw)
+    text = raw if isinstance(raw, str) else _decode(raw)
+    try:  # as bytes in a stated encoding, so the parser doesn't go by what the page declares
+        doc = lxml.html.document_fromstring(text.encode("utf-8", "replace"),
+                                            parser=lxml.html.HTMLParser(encoding="utf-8"))
     except (lxml.etree.ParserError, ValueError):
-        return raw if isinstance(raw, str) else raw.decode("utf-8", "replace")
+        return text
     for ns in list(doc.iter("noscript")):
         inner = ns.text_content() if len(ns) == 0 else lxml.html.tostring(ns, encoding="unicode")
         if "<img" in inner:
@@ -709,7 +736,7 @@ def capture(conn: db.Connection, article_id: int) -> None:
                 return
             if "html" not in ctype and "xml" not in ctype and not data.lstrip()[:1] == b"<":
                 raise FetchError(f"That address is not a web page ({ctype.split(';')[0] or 'unknown type'})")
-            raw_path.write_bytes(data)
+            raw_path.write_text(_decode(data, ctype), encoding="utf-8")
         page = extract(raw_path.read_bytes(), url)
         body = save_images(page, fetcher, folder / "images")
     saved = (art["added_at"] or db.now())[:10]
