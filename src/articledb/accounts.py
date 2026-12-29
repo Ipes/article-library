@@ -5,14 +5,17 @@ hashes, so a copy of this database can't be used to sign in."""
 import base64
 import hashlib
 import hmac
+import logging
 import secrets
 import sqlite3
 import threading
 import time
-from collections import defaultdict, deque
+from collections import deque
 from datetime import UTC, datetime, timedelta
 
 from . import config, db, libraries
+
+log = logging.getLogger("articledb.accounts")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -107,6 +110,7 @@ CREATE INDEX IF NOT EXISTS project_members_user ON project_members(user_id);
 """
 
 MIN_PASSWORD = 10
+MAX_PASSWORD = 1000
 INVITE_DAYS = 7
 SESSION_DAYS = 30
 UNUSED_CLIENT_DAYS = 1  # a client registration nobody approved within a day is removed
@@ -115,6 +119,10 @@ _SCRYPT = {"n": 2**14, "r": 8, "p": 1}
 
 class AccountError(ValueError):
     """A request the user can fix (name taken, password too short, link expired, ...)."""
+
+
+class WrongPassword(AccountError):
+    pass
 
 
 def connect() -> sqlite3.Connection:
@@ -157,7 +165,7 @@ def cleanup() -> dict[str, int]:
     conn = connect()
     try:
         with conn:
-            return {
+            removed = {
                 "sessions": conn.execute("DELETE FROM sessions WHERE expires_at <= ?", (db.now(),)).rowcount,
                 "authorization requests": conn.execute(
                     "DELETE FROM oauth_requests WHERE expires_at <= ?", (now,)).rowcount,
@@ -166,8 +174,22 @@ def cleanup() -> dict[str, int]:
                 "unused clients": conn.execute(
                     "DELETE FROM oauth_clients WHERE last_granted_at IS NULL AND created_at <= ?", (cutoff,)).rowcount,
             }
+        _give_back_space(conn)
+        return removed
     finally:
         conn.close()
+
+
+def _give_back_space(conn: sqlite3.Connection, at_least: int = 1_000_000) -> None:
+    """Deleting rows leaves the file as large as it was, on the disk and in every backup: shrink it."""
+    free = conn.execute("PRAGMA freelist_count").fetchone()[0] * conn.execute("PRAGMA page_size").fetchone()[0]
+    if free < at_least:
+        return
+    try:
+        conn.execute("VACUUM")
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+    except sqlite3.OperationalError as e:  # in use: the next cleanup tries again
+        log.warning("Could not shrink accounts.db: %s", e)
 
 
 def _later(**delta) -> str:
@@ -202,6 +224,8 @@ _DUMMY_HASH = hash_password(secrets.token_hex(8))  # checked for unknown names, 
 def check_password_rules(password: str) -> None:
     if len(password) < MIN_PASSWORD:
         raise AccountError(f"Use a password of at least {MIN_PASSWORD} characters.")
+    if len(password) > MAX_PASSWORD:
+        raise AccountError(f"Use a password of at most {MAX_PASSWORD} characters.")
 
 
 # ---------- users ----------
@@ -239,6 +263,7 @@ def set_disabled(conn: sqlite3.Connection, user_id: int, disabled: bool) -> None
             conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
             conn.execute("DELETE FROM invites WHERE user_id = ?", (user_id,))
             conn.execute("DELETE FROM oauth_tokens WHERE user_id = ?", (user_id,))
+            conn.execute("DELETE FROM oauth_codes WHERE user_id = ?", (user_id,))
             conn.execute("DELETE FROM capture_tokens WHERE user_id = ?", (user_id,))
 
 
@@ -275,7 +300,7 @@ def change_password(conn: sqlite3.Connection, user_id: int, current: str, new: s
     """Also signs out everywhere else (the session `keep_session` stays)."""
     row = conn.execute("SELECT password_hash FROM users WHERE id = ?", (user_id,)).fetchone()
     if row is None or not verify_password(current, row["password_hash"]):
-        raise AccountError("Your current password is not correct.")
+        raise WrongPassword("Your current password is not correct.")
     check_password_rules(new)
     with conn:
         conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (hash_password(new), user_id))
@@ -324,6 +349,8 @@ def accept_invite(conn: sqlite3.Connection, token: str, password: str) -> sqlite
 # ---------- sign-in and sessions ----------
 
 def authenticate(conn: sqlite3.Connection, username: str, password: str) -> sqlite3.Row | None:
+    if len(password) > MAX_PASSWORD:
+        return None
     user = user_by_name(conn, username)
     ok = verify_password(password, user["password_hash"] if user else _DUMMY_HASH)
     if not ok or user is None or user["disabled"] or not user["password_hash"]:
@@ -402,34 +429,92 @@ def capture_token_user(conn: sqlite3.Connection, token: str) -> sqlite3.Row | No
     return user
 
 
-class LoginThrottle:
-    """Slows down password guessing: after `limit` failures within `window` seconds for the
-    same account or the same address, further attempts are refused until the window passes."""
+class Throttle:
+    """Counts events per key ("what:who") within the last `window` seconds and says how long to wait once
+    there were as many as the limit for that kind of key. Kept in memory: a key is only stored when
+    something is counted for it, forgotten when the window has passed, and there are never more than
+    MAX_KEYS, so strangers can't fill the memory with made-up names."""
 
-    def __init__(self, limit: int = 5, window: int = 15 * 60):
-        self.limit, self.window = limit, window
-        self.failures: dict[str, deque[float]] = defaultdict(deque)
+    MAX_KEYS = 20_000
+
+    def __init__(self, window: int, limits: dict[str, int], default: int = 5):
+        self.window, self.limits, self.default = window, limits, default
+        self.events: dict[str, deque[float]] = {}
         self.lock = threading.Lock()
 
+    def _limit(self, key: str) -> int:
+        return self.limits.get(key.partition(":")[0], self.default)
+
     def _recent(self, key: str, now: float) -> deque[float]:
-        times = self.failures[key]
+        times = self.events.get(key)
+        if times is None:
+            return deque()
         while times and times[0] <= now - self.window:
             times.popleft()
+        if not times:
+            del self.events[key]
         return times
 
-    def wait_seconds(self, *keys: str) -> int:
-        """0 when an attempt is allowed, else the seconds until it will be."""
-        now = time.monotonic()
-        with self.lock:
-            waits = [times[0] + self.window - now for k in keys if len(times := self._recent(k, now)) >= self.limit]
+    def _make_room(self, now: float) -> None:
+        if len(self.events) < self.MAX_KEYS:
+            return
+        for key in list(self.events):
+            self._recent(key, now)
+        if len(self.events) >= self.MAX_KEYS:  # still full: the longest quiet ones go, a tenth at a time
+            # Those that are being refused stay longest, or flooding would be a way to be let in again.
+            quiet = sorted(self.events, key=lambda k: (len(self.events[k]) >= self._limit(k), self.events[k][-1]))
+            for key in quiet[:max(1, self.MAX_KEYS // 10)]:
+                del self.events[key]
+
+    def _wait(self, keys: tuple[str, ...], now: float) -> int:
+        waits = [times[0] + self.window - now for k in keys if len(times := self._recent(k, now)) >= self._limit(k)]
         return int(max(waits)) + 1 if waits else 0
 
-    def failed(self, *keys: str) -> None:
+    def _count(self, keys: tuple[str, ...], now: float) -> None:
+        for k in keys:
+            self._recent(k, now)
+            if k not in self.events:
+                self._make_room(now)
+            self.events.setdefault(k, deque()).append(now)
+
+    def take(self, *keys: str) -> int:
+        """0 when an attempt is allowed, which then counts at once; else the seconds until it will be.
+        In one go, so many attempts at the same moment can't all pass before the first is counted."""
         now = time.monotonic()
         with self.lock:
+            wait = self._wait(keys, now)
+            if not wait:
+                self._count(keys, now)
+            return wait
+
+    def give_back(self, *keys: str) -> None:
+        """The attempt just taken was not a failure after all."""
+        with self.lock:
             for k in keys:
-                self._recent(k, now).append(now)
+                if times := self.events.get(k):
+                    times.pop()
+                    if not times:
+                        del self.events[k]
+
+    def wait_seconds(self, *keys: str) -> int:
+        """As `take`, without making an attempt."""
+        with self.lock:
+            return self._wait(keys, time.monotonic())
+
+    def failed(self, *keys: str) -> None:
+        with self.lock:
+            self._count(keys, time.monotonic())
 
     def succeeded(self, key: str) -> None:
         with self.lock:
-            self.failures.pop(key, None)
+            self.events.pop(key, None)
+
+
+class LoginThrottle(Throttle):
+    """Slows down password guessing: after `limit` failures from the same address within `window`
+    seconds, that address has to wait. An account itself only has to wait after `name_limit` failures
+    from all addresses together: with a low limit there, anyone could lock someone else out by typing
+    wrong passwords for their name."""
+
+    def __init__(self, limit: int = 5, window: int = 15 * 60, name_limit: int = 100):
+        super().__init__(window, {"user": name_limit}, default=limit)

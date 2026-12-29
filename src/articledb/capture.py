@@ -67,7 +67,7 @@ def _save(username: str, url: str, html: str) -> int:
         db.init_db(library)
     conn = db.connect(library)
     try:
-        storage.for_library(library).take(len(html))
+        storage.for_library(library).take(len(html.encode("utf-8", "replace")))
         article_id = webpages.add(conn, url, html)
     finally:
         conn.close()

@@ -11,10 +11,11 @@ import re
 import sqlite3
 from urllib.parse import quote
 
-import httpx
-
 from . import config
 from .metadata import USER_AGENT
+from .webpages import Fetcher, FetchError
+
+MAX_CITATION_BYTES = 200_000
 
 STYLES = {  # key -> (label, CSL style name used by doi.org)
     "apa": ("APA 7", "apa"),
@@ -232,16 +233,15 @@ def pretty_bibtex(text: str, art: dict | None = None) -> str:
 def fetch_online(doi: str, style: str, art: dict | None = None) -> str | None:
     csl = STYLES[style][1]
     accept = "application/x-bibtex" if style == "bibtex" else f"text/x-bibliography; style={csl}; locale=en-US"
-    try:
-        resp = httpx.get(
-            f"https://doi.org/{quote(doi, safe='/:;()._-')}",
-            headers={"Accept": accept, "User-Agent": USER_AGENT}, timeout=10, follow_redirects=True,
-        )
-    except httpx.HTTPError:
+    try:  # doi.org sends us on to wherever the DOI's owner says, so fetch it as carefully as a web page
+        with Fetcher(seconds=15, user_agent=USER_AGENT) as fetcher:
+            data, _, _ = fetcher.get(f"https://doi.org/{quote(doi, safe='/:;()._-')}", accept, MAX_CITATION_BYTES)
+    except FetchError:
         return None
-    if resp.status_code != 200 or resp.text.lstrip().startswith(("{", "<!")) or not resp.text.strip():
+    text = data.decode("utf-8", "replace")
+    if text.lstrip().startswith(("{", "<!")) or not text.strip():
         return None
-    return clean_online(resp.text, style, art)
+    return clean_online(text, style, art)
 
 
 def get_citation(conn: sqlite3.Connection, article_id: int, style: str) -> dict:

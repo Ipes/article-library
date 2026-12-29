@@ -113,13 +113,15 @@ def test_sign_out_everywhere_button(conn, monkeypatch):
 
 
 def test_login_throttle():
-    t = accounts.LoginThrottle(limit=3, window=60)
+    t = accounts.LoginThrottle(limit=3, window=60, name_limit=10)
     for _ in range(3):
         assert t.wait_seconds("user:anna", "ip:1") == 0
         t.failed("user:anna", "ip:1")
-    assert t.wait_seconds("user:anna", "ip:2") > 0  # this account is locked from any address
-    assert t.wait_seconds("user:bob", "ip:1") > 0  # and this address for any account
-    assert t.wait_seconds("user:bob", "ip:2") == 0
+    assert t.wait_seconds("user:bob", "ip:1") > 0  # this address has to wait, for any account
+    assert t.wait_seconds("user:anna", "ip:2") == 0  # but the account isn't locked for its owner
+    for n in range(7):
+        t.failed("user:anna", f"ip:other{n}")
+    assert t.wait_seconds("user:anna", "ip:2") > 0  # until very many addresses are guessing together
     t.succeeded("user:anna")
     assert t.wait_seconds("user:anna", "ip:2") == 0
 

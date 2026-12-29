@@ -397,7 +397,7 @@ function renderList() {
   notice.hidden = !dupes;
   notice.innerHTML = state.onlyDupes
     ? `Showing ${dupes} possible duplicate${dupes > 1 ? 's' : ''}. Open one to keep it or delete it. <a href="#" data-dupes="off">Show all articles</a>`
-    : `⚠ ${dupes} article${dupes > 1 ? 's look' : ' looks'} like ${dupes > 1 ? 'duplicates' : 'a duplicate'} of articles already in ${here()}. <a href="#" data-dupes="on">Review</a>`;
+    : `⚠ ${dupes} article${dupes > 1 ? 's look' : ' looks'} like ${dupes > 1 ? 'duplicates' : 'a duplicate'} of articles already in ${esc(here())}. <a href="#" data-dupes="on">Review</a>`;
   const list = visibleArticles();
   const scope = articlesInFolder();
   const visible = new Set(list.map((a) => a.id));
@@ -852,7 +852,7 @@ window.addEventListener('beforeunload', (e) => {
 
 const currentProject = () => projectList.find((p) => p.id === project);
 
-/** This library, for messages: “Reefs” or “your library”. */
+/** This library, for messages: “Reefs” or “your library”. Plain text: in HTML, use esc(here()). */
 function here() {
   return project ? `“${currentProject()?.name ?? 'this project'}”` : 'your library';
 }

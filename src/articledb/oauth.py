@@ -57,7 +57,12 @@ def auth_settings() -> AuthSettings:
 
 
 def _redirect_allowed(uri: str) -> bool:
-    host = urlparse(uri).hostname or ""
+    """Only a known host, and only encrypted; without encryption only to the user's own computer, where
+    apps such as Claude Code wait for the answer."""
+    parts = urlparse(uri)
+    host = parts.hostname or ""
+    if parts.scheme != "https" and not (parts.scheme == "http" and host in ("localhost", "127.0.0.1", "::1")):
+        return False
     return any(host == h or host.endswith("." + h) for h in config.OAUTH_REDIRECT_HOSTS)
 
 

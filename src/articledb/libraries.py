@@ -98,6 +98,34 @@ def library_usage(lib: Path) -> dict:
     return {"articles": articles, "bytes": sum(f.stat().st_size for f in lib.rglob("*") if f.is_file())}
 
 
+def set_aside_unknown() -> list[tuple[Path, Path]]:
+    """After a restore: moves every library that no account or project in accounts.db belongs to out of the
+    way, to data/set-aside/<time>/. They were made after the day of the backup. Left where they are, the
+    next account or project with the same name or number would open them. Returns [(from, to)]."""
+    from datetime import UTC, datetime
+
+    from . import accounts
+
+    conn = accounts.connect()
+    try:
+        known = {config.USERS_DIR: {r[0] for r in conn.execute("SELECT username FROM users")},
+                 config.PROJECTS_DIR: {str(r[0]) for r in conn.execute("SELECT id FROM projects")}}
+    finally:
+        conn.close()
+    if not known[config.USERS_DIR]:
+        raise RuntimeError("accounts.db has no accounts, so nothing was moved. Was it restored?")
+    aside = config.DATA_DIR / "set-aside" / f"{datetime.now(UTC):%Y%m%d-%H%M%S}"
+    moved = []
+    for root, names in known.items():
+        for folder in sorted(root.iterdir()) if root.is_dir() else []:
+            if folder.is_dir() and folder.name not in names:
+                target = aside / root.name / folder.name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(folder, target)
+                moved.append((folder, target))
+    return moved
+
+
 FILE_DIRS = ("pdfs", "web", "trash/pdfs", "trash/web")  # what a library's database refers to
 MISSING_LIST = "missing-files.txt"
 

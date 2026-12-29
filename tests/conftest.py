@@ -48,6 +48,7 @@ def library(data_dir, fake_ai):
 @pytest.fixture(autouse=True)
 def fresh_login_throttle(monkeypatch):
     """Failed sign-ins in one test must not lock out the next."""
-    from articledb import accounts, webauth
+    from articledb import accounts, limits, webauth
 
     monkeypatch.setattr(webauth, "throttle", accounts.LoginThrottle())
+    monkeypatch.setattr(limits, "throttle", limits.new_throttle())

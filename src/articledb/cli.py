@@ -1,4 +1,4 @@
-"""Command line: `articledb serve | add | mcp | search | reindex | migrate | account | backup | claude-config`."""
+"""Command line: `articledb serve | add | mcp | search | reindex | migrate | account | backup | after-restore | claude-config`."""
 
 import argparse
 import json
@@ -187,6 +187,18 @@ def cmd_backup(args):
         print(copy)
 
 
+def cmd_after_restore(args):
+    from . import accounts
+
+    accounts.init()
+    moved = libraries.set_aside_unknown()
+    for old, new in moved:
+        print(f"Set aside: {old} -> {new}")
+    if moved:
+        print("These libraries are newer than the backup, so no account or project belongs to them. Look whether "
+              "you still need them, then delete them.")
+
+
 def main():
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s", stream=sys.stderr)
     logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -236,6 +248,10 @@ def main():
     p.add_argument("--with-files", action="store_true",
                    help="also link every PDF and saved page next to them, checked to be complete (dest on the data disk)")
     p.set_defaults(func=cmd_backup)
+
+    p = sub.add_parser("after-restore", help="set aside the libraries that are newer than a restored accounts.db "
+                                             "(articledb-restore does this)")
+    p.set_defaults(func=cmd_after_restore)
 
     p = sub.add_parser("claude-config", parents=[user], help="show or install the Claude Desktop MCP configuration")
     p.add_argument("--install", action="store_true")

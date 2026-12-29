@@ -41,7 +41,12 @@ restore_deleted deleted-projects projects
 # A write-ahead log left from the current database would be applied to the restored one.
 find "$DATA" \( -name '*.db-wal' -o -name '*.db-shm' \) -delete
 rclone copy --ignore-times "r2:$R2_BUCKET/databases/$day" "$DATA" --include "*.db"
+# Users and projects made after that day are not in the restored accounts.db, but their folders are still
+# here (or came along from the bucket). A new project would get the number, and so the articles, of one of them.
+articledb after-restore
 # The restored accounts.db may hold sessions, Claude connections and capture tokens that were
 # revoked after that day: end them all. Everyone signs in again and reconnects Claude.
 articledb account sign-out-everyone
-echo "Restored. Everyone has to sign in again (and reconnect Claude). Start the app: docker compose up -d"
+echo "Restored. Everyone has to sign in again (and reconnect Claude)."
+echo "Accounts you disabled and people who left a project after $day have their access back: look at the"
+echo "Admin page and ask the owners of the projects to check their members. Start the app: docker compose up -d"

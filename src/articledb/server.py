@@ -30,6 +30,7 @@ from . import (
     journal,
     legal,
     libraries,
+    limits,
     mcp_server,
     oauth,
     projectpages,
@@ -105,7 +106,8 @@ def _tidy_libraries():
                      "removed %d old captured pages", library.name, purged, forgotten, captures)
 
 
-app = FastAPI(title="Article Library", lifespan=lifespan)
+# No /docs and /openapi.json: a description of every function is of use to an attacker only.
+app = FastAPI(title="Article Library", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
 app.include_router(webauth.router)
 app.include_router(oauth.router)
@@ -142,6 +144,9 @@ async def revalidate_ui_files(request, call_next):
     if path == "/" or path.startswith(("/static/", "/article/")):
         response.headers.setdefault("Cache-Control", "no-cache")
     return response
+
+
+app.add_middleware(limits.RequestLimits)  # the last one added is the first to see a request
 
 
 @dataclass(frozen=True)
@@ -363,7 +368,7 @@ def add_web_page(page: WebPageIn, lib: Library, access: CurrentAccess, user: web
     conn = db.connect(lib)
     try:
         try:
-            storage.for_library(lib).take(len(page.html or ""))
+            storage.for_library(lib).take(len((page.html or "").encode("utf-8", "replace")))
             article_id = webpages.add(conn, page.url, page.html)
         except ValueError as e:
             raise HTTPException(400, str(e))
@@ -440,9 +445,9 @@ def update_article(article_id: int, update: ArticleUpdate, lib: Library, access:
             if current not in (base, fields["notes"] or ""):
                 raise HTTPException(409, {"message": "These notes were changed elsewhere since you opened them.",
                                           "notes": current})
-        if access.project_id is not None and "notes" in fields:  # in a project, everyone has their own notes
-            edits.set_member_notes(conn, article_id, access.username, fields.pop("notes") or "")
         try:
+            if access.project_id is not None and "notes" in fields:  # in a project, everyone has their own notes
+                edits.set_member_notes(conn, article_id, access.username, fields.pop("notes") or "")
             edits.update_article(conn, article_id, fields)
         except ValueError as e:
             raise HTTPException(400, str(e))
@@ -685,7 +690,12 @@ def _own_annotation(conn, access: Access, annotation_id: int) -> None:
 
 @app.patch("/api/annotations/{annotation_id}")
 def update_annotation(annotation_id: int, update: AnnotationUpdate, lib: Library, access: CurrentAccess):
-    fields = update.model_dump(exclude_unset=True)
+    fields = update.model_dump(exclude_none=True)
+    try:
+        edits.check_length(fields.get("note"), edits.MAX_NOTE, "The note")
+        edits.check_length(fields.get("color"), edits.MAX_COLOR, "The colour")
+    except ValueError as e:
+        raise HTTPException(400, str(e))
     conn = db.connect(lib)
     try:
         _own_annotation(conn, access, annotation_id)

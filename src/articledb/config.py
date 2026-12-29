@@ -49,7 +49,7 @@ CLIENT_IP_HEADER = os.environ.get("ARTICLEDB_CLIENT_IP_HEADER", "").strip().lowe
 # Where the Claude connector's sign-in may send people back to (host names; subdomains included).
 OAUTH_REDIRECT_HOSTS = [
     h.strip().lower()
-    for h in os.environ.get("ARTICLEDB_OAUTH_REDIRECT_HOSTS", "claude.ai,claude.com,localhost,127.0.0.1").split(",")
+    for h in os.environ.get("ARTICLEDB_OAUTH_REDIRECT_HOSTS", "claude.ai,claude.com,localhost,127.0.0.1,::1").split(",")
     if h.strip()
 ]
 

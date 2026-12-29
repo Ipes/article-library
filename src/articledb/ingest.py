@@ -8,7 +8,7 @@ import threading
 from collections import deque
 from pathlib import Path
 
-from . import db, webpages
+from . import db, storage, webpages
 from .duplicates import backfill as backfill_duplicates
 from .duplicates import check_duplicate, minhash
 from .embed import EmbeddingError, embed, in_background
@@ -16,6 +16,10 @@ from .metadata import build_metadata
 from .pdfparse import parse_pdf
 
 log = logging.getLogger("articledb.ingest")
+
+# In an article's `error` while its status is still 'queued', 'fetching' or 'processing': the app stopped
+# while handling it, and it gets one more try.
+INTERRUPTED = "The app stopped while handling this article"
 
 
 def pdf_path(conn: db.Connection, sha256: str) -> Path:
@@ -62,15 +66,16 @@ def embedding_text(title: str, chunk: dict) -> str:
     return f"{title}\n{chunk.get('section') or ''}\n\n{chunk['text']}"
 
 
-def ingest_article(conn: db.Connection, article_id: int, refresh_metadata: bool = True) -> None:
-    """Parse, chunk and embed one article (also used to re-index)."""
+def ingest_article(conn: db.Connection, article_id: int, refresh_metadata: bool = True, limited: bool = False) -> None:
+    """Parse, chunk and embed one article (also used to re-index). With `limited`, a web page is only
+    saved if its owner has the storage left for it."""
     art = conn.execute("SELECT * FROM articles WHERE id = ?", (article_id,)).fetchone()
     if art is None:
         return
     if art["source_type"] == "web" and not pdf_path(conn, art["sha256"]).exists():
         # A web page not saved yet (or whose saving failed): fetch, clean and lay it out first.
         _set_status(conn, article_id, "fetching")
-        webpages.capture(conn, article_id)
+        webpages.capture(conn, article_id, storage.for_library(conn.library) if limited else None)
         art = conn.execute("SELECT * FROM articles WHERE id = ?", (article_id,)).fetchone()
         refresh_metadata = True
     _set_status(conn, article_id, "processing")
@@ -131,9 +136,13 @@ def ingest_article(conn: db.Connection, article_id: int, refresh_metadata: bool 
 
 
 def _set_status(conn: db.Connection, article_id: int, status: str, error: str | None = None) -> None:
-    """Also sets updated_at, by which an open library page notices the change."""
-    conn.execute("UPDATE articles SET status = ?, error = ?, updated_at = ? WHERE id = ?",
-                 (status, error, db.now(), article_id))
+    """Also sets updated_at, by which an open library page notices the change. On the way (fetching,
+    processing) a note that it was INTERRUPTED before stays."""
+    if status in ("fetching", "processing"):
+        conn.execute("UPDATE articles SET status = ?, updated_at = ? WHERE id = ?", (status, db.now(), article_id))
+    else:
+        conn.execute("UPDATE articles SET status = ?, error = ?, updated_at = ? WHERE id = ?",
+                     (status, error, db.now(), article_id))
     conn.commit()
 
 
@@ -272,15 +281,31 @@ class IngestWorker:
         for library in libraries:
             conn = db.connect(library)
             try:
-                pending = conn.execute(
-                    "SELECT id FROM articles WHERE status IN ('queued', 'fetching', 'processing') ORDER BY id"
-                ).fetchall()
+                pending = self._unfinished(conn)
             finally:
                 conn.close()
-            for row in pending:
-                self.submit(library, row["id"])
+            for article_id in pending:
+                self.submit(library, article_id)
             self.submit(library, None)
         self.thread.start()
+
+    def _unfinished(self, conn: db.Connection) -> list[int]:
+        """What was waiting when the app stopped, and last what it was handling at that moment. That gets
+        one more try, as most of the time the app was simply updated. If the app stops again during that
+        try, the article is probably what stops it: then it is left alone until the user tries again."""
+        pending = [r["id"] for r in conn.execute(
+            "SELECT id FROM articles WHERE status = 'queued' ORDER BY error IS NOT NULL, id")]
+        for row in conn.execute("""SELECT id, error FROM articles WHERE status IN ('fetching', 'processing')
+                                   ORDER BY id""").fetchall():
+            if row["error"] == INTERRUPTED:
+                log.error("%s: article %d was being handled twice when the app stopped; left alone",
+                          conn.library.name, row["id"])
+                _set_status(conn, row["id"], "error", "The app stopped twice while handling this article, so it "
+                            "was left alone. You can try again, or delete it.")
+            else:
+                _set_status(conn, row["id"], "queued", INTERRUPTED)
+                pending.append(row["id"])
+        return pending
 
     def submit(self, library: Path, article_id: int | None):
         with self.cond:
@@ -337,7 +362,7 @@ class IngestWorker:
                         log.info("%s: embedded %d chunks that had no vectors yet", library.name, n)
                     continue
                 self.current = (library, article_id)
-                ingest_article(conn, article_id)
+                ingest_article(conn, article_id, limited=True)
                 log.info("%s: indexed article %d", library.name, article_id)
             except Exception as e:  # keep the worker alive; surface the error in the UI
                 log.exception("%s: failed to index article %s", library.name, article_id)

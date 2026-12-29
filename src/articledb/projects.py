@@ -86,9 +86,15 @@ def for_user(conn: sqlite3.Connection, user_id: int) -> list[dict]:
 
 def create(conn: sqlite3.Connection, owner_id: int, name: str) -> int:
     name = _name(name)
+    # The number is also the folder's name. Never one that has a folder already: after an older accounts.db
+    # was put back, that folder can be a newer project's, with other people's articles in it.
+    folders = [int(p.name) for p in config.PROJECTS_DIR.iterdir() if p.name.isdecimal()] \
+        if config.PROJECTS_DIR.is_dir() else []
     with conn:
         project_id = conn.execute(
-            "INSERT INTO projects(name, created_by, created_at) VALUES (?, ?, ?)", (name, owner_id, db.now())
+            """INSERT INTO projects(id, name, created_by, created_at) VALUES
+               (MAX(?, COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'projects'), 0)) + 1, ?, ?, ?)""",
+            (max(folders, default=0), name, owner_id, db.now()),
         ).lastrowid
         conn.execute(
             "INSERT INTO project_members(project_id, user_id, role, added_at) VALUES (?, ?, 'owner', ?)",

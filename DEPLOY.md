@@ -72,6 +72,8 @@ What gets backed up:
 - **Shared projects:** the same, with `projects/<id>/` and `deleted-projects/<date>/`. Deleting a project removes its folder from the server; its PDFs then wait in `deleted-projects/<date>/` and its database in the dated database copies.
 - **One moment in time:** the databases are copied first, then every PDF and saved page they refer to is hard-linked next to them (`data/.backup-stage/`, no extra space) and checked against them. If an article is deleted in between, it is all taken again. Files go up first and the dated database folder last, so a database folder is only there once its files are. A file that is missing from the library itself is listed in `databases/<date>/missing-files.txt` (and in the backup log) rather than stopping the backup.
 - **After a restore** everyone is signed out, and Claude connections, capture tokens and sign-in links are revoked (an older `accounts.db` could otherwise bring back access that was taken away since). People sign in again and reconnect Claude.
+- **Newer than the backup:** libraries of accounts and projects that were made after the day you restore are moved to `/data/set-aside/<time>/`, because a new project could otherwise open them. The restore script lists them. Look whether you still need them, then delete them; they are not in the backups.
+- **Who has access** goes back to that day too. Accounts you disabled since are active again, and people who left a project are back in it. Check both.
 - **Space:** the bucket holds the current PDFs plus about 11 database copies; older copies are deleted on each run. Check with `docker compose exec backup rclone size r2:articledb-backup`.
 
 ## 4. Start
@@ -148,7 +150,7 @@ Uploading works for any number of PDFs, but the server indexes about 100 an hour
 | --- | --- |
 | Update to a new version | On the Mac, test in the server's image first (its SQLite is older than the Mac's): `docker build -t articledb . && deploy/test-in-image.sh`. Then merge into `main` and push, and on the server `git pull && docker compose up -d --build` |
 | See what's happening | `docker compose logs -f app` (or `tunnel`, `backup`, `ollama`) |
-| New sign-in link (forgotten password) | Admin page → *New link*, or `docker compose exec app articledb account link <name>` |
+| New sign-in link (forgotten password) | Admin page → *Reset password*, or `docker compose exec app articledb account link <name>` |
 | Accounts | `docker compose exec app articledb account list` |
 | Search from the command line | `docker compose exec app articledb search --user <name> "query"` |
 | Back up now | `docker compose exec backup articledb-backup --now` |
@@ -166,7 +168,8 @@ Uploading works for any number of PDFs, but the server indexes about 100 an hour
   - On a slow connection the first opening of an article is the slow part: PDFs average a few MB. Browsers keep them afterwards.
 - **Security:**
   - Only Cloudflare reaches the app, and the server accepts SSH only.
-  - After 5 wrong passwords, only that visitor is paused, thanks to `ARTICLEDB_CLIENT_IP_HEADER=cf-connecting-ip` in `compose.yaml`.
+  - After 5 wrong passwords only that visitor's internet address is paused, for 15 minutes, thanks to `ARTICLEDB_CLIENT_IP_HEADER=cf-connecting-ip` in `compose.yaml`. An account itself is only paused after 100 wrong passwords from all addresses together. So someone with 20 or more addresses can still lock a person out for a while.
+  - Requests have a maximum size, and apps can only register so often (`src/articledb/limits.py`). As a last resort the `app` service may use 4 GB of memory; `APP_MEMORY` in `.env` changes that.
   - Keep Ubuntu updated with `sudo apt upgrade`, or turn on unattended upgrades.
 - **The address doesn't resolve right after you add the route.** If you looked it up *before* the route existed, your computer or DNS service may remember "doesn't exist" for up to 30 minutes. Tailscale's DNS (100.100.100.100) does this too. Wait, reconnect Tailscale, or try from a phone on mobile data.
 - **If Claude can't connect** while the web UI works:

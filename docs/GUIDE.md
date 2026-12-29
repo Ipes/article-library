@@ -125,13 +125,13 @@ uv run articledb account list
 ```
 
 - An account named like an existing library folder (for example one made by `migrate`) gets that library.
-- Administrators manage users on the **Admin** page (`/admin`). They see how many articles each library holds and how much space it takes, never what is in it.
+- Administrators manage users on the **Admin** page (`/admin`). The page shows how many articles each library holds and how much space it takes, not what is in it. A *Reset password* link opens the account for whoever uses it, so send it only to its owner.
 - Everyone can change their password, find their Claude connector address, and disconnect apps on **Your account** (`/account`).
 
 How sign-in is protected:
 - **What is stored:** passwords as scrypt hashes; sign-in links and sessions only as SHA-256 hashes. All of this lives in `data/accounts.db`.
 - **Lifetimes:** sign-in links work once and expire after 7 days. Sessions last 30 days.
-- **Wrong passwords:** after five wrong passwords for an account or from one address, sign-in is paused for 15 minutes.
+- **Wrong passwords:** after five wrong passwords from one address, sign-in from that address is paused for 15 minutes. An account is only paused for everyone after 100 wrong passwords from all addresses together.
 - **Cookies and forms:** cookies are HttpOnly, `SameSite=Lax`, and *Secure* when `ARTICLEDB_PUBLIC_URL` starts with `https://`. Requests from other sites that would change something are refused.
 - **The public address:** set `ARTICLEDB_PUBLIC_URL` to the address people use, since sign-in links are built from it.
 

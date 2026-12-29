@@ -1,6 +1,7 @@
 """Changes to an article's details and annotations, shared by the web app and the Claude connector."""
 
 import json
+import math
 import sqlite3
 
 from . import citations, db
@@ -11,13 +12,32 @@ from .pdfparse import spans_to_rects
 
 INFO_FIELDS = ("title", "authors", "year", "journal", "doi", "arxiv_id", "abstract", "tags")
 
+# Far more than anyone writes, but not without end: notes aren't counted for the storage limit beforehand,
+# and in a shared project everyone has to load them. In characters.
+MAX_LENGTH = {"title": 1000, "journal": 500, "doi": 300, "arxiv_id": 100, "abstract": 20_000, "notes": 200_000}
+MAX_ITEMS = {"authors": 5000, "tags": 200}
+MAX_ITEM = 200
+MAX_NOTE = 20_000  # of one highlight, and the text it marks
+MAX_COLOR = 20
+MAX_RECTS = 2000  # the lines a highlight is made of
+
+
+def check_length(text: str | None, limit: int, what: str) -> None:
+    if text is not None and len(text) > limit:
+        raise ValueError(f"{what} can have at most {limit:,} characters (this has {len(text):,})")
+
 
 def _clean(field: str, value):
     """Tidy a new value for an article field; ValueError if it can't be used."""
-    if value is None:
-        return None
     if field in ("authors", "tags"):
-        return [" ".join(str(v).split()) for v in value if str(v).strip()]
+        items = [" ".join(str(v).split()) for v in value or [] if str(v).strip()]
+        if len(items) > MAX_ITEMS[field] or any(len(v) > MAX_ITEM for v in items):
+            raise ValueError(f"Use at most {MAX_ITEMS[field]} {field}, of at most {MAX_ITEM} characters each")
+        return items
+    if value is None:
+        return "" if field == "notes" else None
+    if field in MAX_LENGTH:
+        check_length(value, MAX_LENGTH[field], f"The {field.replace('_id', ' number')}")
     if field == "year":
         year = int(value)
         if not 1000 <= year <= 2100:
@@ -70,6 +90,14 @@ def add_annotation(conn: sqlite3.Connection, article_id: int, rects: list, quote
     library, `member` is whose annotation it is: who made it, or who asked Claude to."""
     if not rects:
         raise ValueError("An annotation needs at least one rectangle")
+    if len(rects) > MAX_RECTS:
+        raise ValueError("This highlight is too long; make it in parts")
+    # Everyone in a project gets these numbers, and one that can't be sent breaks the article for all.
+    if any(len(r) != 5 or not all(math.isfinite(v) and abs(v) <= 100_000 for v in r) or r[0] < 0 for r in rects):
+        raise ValueError("That is not a position in the article")
+    check_length(quote, MAX_NOTE, "The highlighted text")
+    check_length(note, MAX_NOTE, "The note")
+    check_length(color, MAX_COLOR, "The colour")
     rects = [[int(r[0]), *[round(v, 1) for v in r[1:5]]] for r in rects]
     cur = conn.execute(
         """INSERT INTO annotations(article_id, page, rects, quote, note, color, author, member,
@@ -100,6 +128,7 @@ def set_member_notes(conn: sqlite3.Connection, article_id: int, member: str, not
                      embed_now: bool = True) -> None:
     """In a project library: replace one member's notes on the article (empty notes remove them)."""
     notes = (notes or "").strip()
+    check_length(notes, MAX_LENGTH["notes"], "The notes")
     old = conn.execute("SELECT notes FROM article_notes WHERE article_id = ? AND member = ?",
                        (article_id, member)).fetchone()
     if (old["notes"] if old else "") == notes:

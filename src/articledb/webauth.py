@@ -1,6 +1,7 @@
 """Signing in: the login, invite, account and admin pages, and `current_user`, the check that
 every page and API call goes through to find out whose library it may use."""
 
+import ipaddress
 import sqlite3
 from datetime import UTC, datetime
 from html import escape
@@ -75,6 +76,19 @@ def _client_ip(request: Request) -> str:
     if config.CLIENT_IP_HEADER and (ip := request.headers.get(config.CLIENT_IP_HEADER)):
         return ip.split(",")[-1].strip()  # X-Forwarded-For: anything before the proxy's own entry is the visitor's say
     return request.client.host if request.client else "?"
+
+
+def client_network(request: Request) -> str:
+    """Whom to count failed attempts for: the visitor's address, or for IPv6 the network it is in, as
+    one connection at home has more IPv6 addresses than anyone could count."""
+    ip = _client_ip(request)
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return ip[:64]
+    if addr.version == 6 and addr.ipv4_mapped:
+        return str(addr.ipv4_mapped)
+    return str(ipaddress.ip_network((addr, 64), strict=False)) if addr.version == 6 else str(addr)
 
 
 def _safe_next(target: str) -> str:
@@ -165,17 +179,22 @@ def login(
     password: Annotated[str, Form()] = "",
     next: Annotated[str, Form()] = "/",
 ):
-    keys = (f"user:{username.strip().lower()}", f"ip:{_client_ip(request)}")
-    wait = throttle.wait_seconds(*keys)
+    name = username.strip().lower()
+    keys = (f"ip:{client_network(request)}",)
+    if libraries.USER_RE.match(name):  # anything else can't be an account, so there is nothing to protect
+        keys += (f"user:{name}",)
+    else:
+        username = ""
+    wait = throttle.take(*keys)  # counts as a failure until the password turns out to be right
     if wait:
         return _login_page(next, f"Too many failed attempts. Try again in {wait // 60 + 1} minutes.", username, 429)
     conn = accounts.connect()
     try:
         user = accounts.authenticate(conn, username, password)
         if user is None:
-            throttle.failed(*keys)
             return _login_page(next, "Wrong user name or password.", username, 400)
-        throttle.succeeded(keys[0])
+        throttle.give_back(keys[0])
+        throttle.succeeded(f"user:{name}")
         return _signed_in(next, accounts.create_session(conn, user["id"]))
     finally:
         conn.close()
@@ -334,10 +353,18 @@ def change_password(
 ):
     if password != repeat:
         return _account_page(user, error="The two new passwords are not the same.", status=400)
+    key = f"change:{user['id']}"  # whoever finds a signed-in browser can't go on guessing the password
+    wait = throttle.take(key)
+    if wait:
+        return _account_page(user, error=f"Too many failed attempts. Try again in {wait // 60 + 1} minutes.", status=429)
     conn = accounts.connect()
     try:
         accounts.change_password(conn, user["id"], current, password, keep_session=request.cookies.get(COOKIE))
+        throttle.succeeded(key)
+    except accounts.WrongPassword as e:
+        return _account_page(user, error=str(e), status=400)
     except accounts.AccountError as e:
+        throttle.give_back(key)  # the current password was right, the new one isn't good enough
         return _account_page(user, error=str(e), status=400)
     finally:
         conn.close()
@@ -450,7 +477,9 @@ def _admin_page(admin: sqlite3.Row, link: tuple[str, str] | None = None, error: 
     {projects_html}
     <p class="hint">Storage counts an account's own library, its trash and the shared projects it created. An empty
       limit is the standard one ({f"{config.QUOTA_GB:g} GB" if config.QUOTA_GB else "no limit"}); 0 is no limit.</p>
-    <p class="hint">Every library is private. Administrators see how big a library is, never what is in it.</p>""",
+    <p class="hint">Every library is private. The Admin page shows how big a library is, not what
+      is in it. But a reset link opens the account for whoever uses it: send it only to its owner, whose password
+      stops working once it is used.</p>""",
                  status=status, wide=True)
 
 

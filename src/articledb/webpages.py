@@ -14,17 +14,24 @@ to it in web/<web_id>/, so a page can be processed again later even if it has go
 
 Fetching is guarded: the server only ever connects to public internet addresses, never to itself,
 the other containers (Ollama) or the cloud's metadata service, also not through a redirect.
+Pages are saved one at a time for everyone, so each gets a limited time (FETCH_SECONDS for everything
+that is fetched, LAYOUT_SECONDS for the PDF), and pictures a limited size.
 """
 
+import codecs
 import hashlib
 import html as htmllib
 import io
 import ipaddress
 import json
 import logging
+import math
 import re
 import shutil
 import socket
+import subprocess
+import sys
+import time
 import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import date
@@ -39,15 +46,21 @@ import trafilatura
 from PIL import Image
 
 from . import config, db
+from .storage import Room, StorageFull
 
 log = logging.getLogger("articledb.webpages")
 
-FETCH_TIMEOUT = 20
+FETCH_TIMEOUT = 20  # without any answer
+FETCH_SECONDS = 90  # for a page with all its images, however slowly they trickle in
+LAYOUT_SECONDS = 120
+SVG_SECONDS = 10
+MAX_URL = 2000
 KEEP_CAPTURE_DAYS = 30
 MAX_REDIRECTS = 5
 MAX_PAGE_BYTES = 15_000_000
 MAX_IMAGE_BYTES = 10_000_000
 MAX_IMAGES = 40
+MAX_IMAGE_PIXELS = 40_000_000  # opened, a picture takes 4 bytes a pixel, however small its file is
 MIN_IMAGE_PX = 64  # smaller images are icons, avatars, spacers or tracking pixels
 MIN_LEAD_IMAGE_PX = 300
 # Sites refuse or strip pages for clients that don't look like a browser.
@@ -107,6 +120,8 @@ def enabled_for(username: str) -> bool:
 def check_url(url: str) -> str:
     """The URL, trimmed, if it is a web address the library may save; ValueError otherwise."""
     url = (url or "").strip()
+    if len(url) > MAX_URL:
+        raise ValueError(f"That address is too long (more than {MAX_URL} characters)")
     parts = urlsplit(url)
     if parts.scheme not in ("http", "https") or not parts.hostname:
         raise ValueError("That is not a web address (it should start with http:// or https://)")
@@ -124,10 +139,17 @@ def normalize_url(url: str | None) -> str:
     return urlunsplit(("https", host, parts.path.rstrip("/") or "/", urlencode(query), ""))
 
 
+# IPv6 addresses that networks without IPv4 use to reach an IPv4 address, which is in the last 32 bits.
+NAT64 = (ipaddress.ip_network("64:ff9b::/96"), ipaddress.ip_network("64:ff9b:1::/48"))
+
+
 def _public_ip(ip: str) -> bool:
     addr = ipaddress.ip_address(ip.split("%")[0])
-    if addr.version == 6 and addr.ipv4_mapped:
-        addr = addr.ipv4_mapped
+    if addr.version == 6:
+        inner = addr.ipv4_mapped or addr.sixtofour
+        if any(addr in net for net in NAT64):
+            inner = ipaddress.ip_address(int(addr) & 0xFFFFFFFF)
+        addr = inner or addr
     return addr.is_global and not addr.is_multicast
 
 
@@ -146,16 +168,53 @@ def _check_host(host: str, port: int) -> None:
     _public_address(host, port)
 
 
+def _time_left(until: float, timeout: float | None, error: type[Exception]) -> float | None:
+    """The time-out for the next step: as asked, but not past `until`."""
+    left = until - time.monotonic()
+    if left <= 0:
+        raise error("out of time")
+    if math.isinf(left):
+        return timeout
+    return left if timeout is None else min(timeout, left)
+
+
+class _TimedStream(httpcore.NetworkStream):
+    """A connection that can't be read from after `until`. A time-out per read isn't enough: a site that
+    sends one byte every few seconds never reaches it."""
+
+    def __init__(self, stream: httpcore.NetworkStream, until: float):
+        self._stream, self._until = stream, until
+
+    def read(self, max_bytes, timeout=None):
+        return self._stream.read(max_bytes, _time_left(self._until, timeout, httpcore.ReadTimeout))
+
+    def write(self, buffer, timeout=None):
+        self._stream.write(buffer, _time_left(self._until, timeout, httpcore.WriteTimeout))
+
+    def close(self):
+        self._stream.close()
+
+    def start_tls(self, ssl_context, server_hostname=None, timeout=None):
+        timeout = _time_left(self._until, timeout, httpcore.ConnectTimeout)
+        return _TimedStream(self._stream.start_tls(ssl_context, server_hostname, timeout), self._until)
+
+    def get_extra_info(self, info):
+        return self._stream.get_extra_info(info)
+
+
 class _PublicOnly(httpcore.NetworkBackend):
     """Opens connections only to an address checked at that moment, so a name can't resolve to a
     public address for the check and to an internal one for the connection (DNS rebinding). TLS
-    still checks the certificate against the host name."""
+    still checks the certificate against the host name. Nothing is read after `until`."""
 
-    def __init__(self):
+    def __init__(self, until: float = math.inf):
         self._real = httpcore.SyncBackend()
+        self._until = until
 
     def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
-        return self._real.connect_tcp(_public_address(host, port), port, timeout, local_address, socket_options)
+        address = _public_address(host, port)
+        timeout = _time_left(self._until, timeout, httpcore.ConnectTimeout)
+        return _TimedStream(self._real.connect_tcp(address, port, timeout, local_address, socket_options), self._until)
 
     def connect_unix_socket(self, path, timeout=None, socket_options=None):
         raise FetchError("Not a web address")
@@ -164,21 +223,22 @@ class _PublicOnly(httpcore.NetworkBackend):
         self._real.sleep(seconds)
 
 
-def _guarded_transport() -> httpx.HTTPTransport:
+def _guarded_transport(until: float = math.inf) -> httpx.HTTPTransport:
     transport = httpx.HTTPTransport()
     pool = transport._pool  # httpx has no public option for this; test_web checks it stays in place
     assert isinstance(pool._network_backend, httpcore.SyncBackend)
-    pool._network_backend = _PublicOnly()
+    pool._network_backend = _PublicOnly(until)
     return transport
 
 
 class Fetcher:
-    """Fetches pages and images, only from public internet addresses."""
+    """Fetches pages and images, only from public internet addresses, and for `seconds` in all."""
 
-    def __init__(self):
+    def __init__(self, seconds: float | None = None, user_agent: str = USER_AGENT):
+        self.until = time.monotonic() + (FETCH_SECONDS if seconds is None else seconds)
         self.client = httpx.Client(
-            transport=_guarded_transport(), timeout=FETCH_TIMEOUT, follow_redirects=False, trust_env=False,
-            headers={"User-Agent": USER_AGENT, "Accept-Language": "en-US,en;q=0.9"},
+            transport=_guarded_transport(self.until), timeout=FETCH_TIMEOUT, follow_redirects=False, trust_env=False,
+            headers={"User-Agent": user_agent, "Accept-Language": "en-US,en;q=0.9"},
         )
 
     def __enter__(self):
@@ -194,6 +254,8 @@ class Fetcher:
             parts = urlsplit(url)
             if parts.scheme not in ("http", "https") or not parts.hostname:
                 raise FetchError(f"Not a web address: {url[:100]}")
+            if time.monotonic() >= self.until:  # before looking up the name, which takes time too
+                raise FetchError(f"{parts.hostname} took too long to answer")
             _check_host(parts.hostname, parts.port or (443 if parts.scheme == "https" else 80))  # a clear message
             try:
                 with self.client.stream("GET", url, headers=headers) as r:  # connects only to public addresses
@@ -208,6 +270,8 @@ class Fetcher:
                         if len(data) > max_bytes:
                             raise FetchError(f"{parts.hostname} sent more than {max_bytes // 1_000_000} MB")
                     return bytes(data), str(r.url), r.headers.get("content-type", "")
+            except httpx.TimeoutException:
+                raise FetchError(f"{parts.hostname} took too long to answer") from None
             except httpx.HTTPError as e:
                 raise FetchError(f"Could not reach {parts.hostname}: {e.__class__.__name__}") from None
         raise FetchError("Too many redirects")
@@ -262,6 +326,15 @@ def _srcset_best(srcset: str) -> str | None:
     return best
 
 
+# The encodings browsers know, by Python's names. A page may name any encoding, and Python has some that no page uses
+# and that a page could abuse: 'punycode' needs hours for 15 MB, 'unicode_escape' gives text that can't be saved.
+WEB_ENCODINGS = frozenset(
+    "utf-16 utf-16-le utf-16-be cp866 cp874 cp932 cp949 cp1250 cp1251 cp1252 cp1253 cp1254 cp1255 cp1256 cp1257 cp1258"
+    " iso8859-2 iso8859-3 iso8859-4 iso8859-5 iso8859-6 iso8859-7 iso8859-8 iso8859-9 iso8859-10 iso8859-11 iso8859-13"
+    " iso8859-14 iso8859-15 iso8859-16 tis-620 koi8-r koi8-u mac-roman mac-cyrillic gb2312 gbk gb18030 big5 big5hkscs"
+    " euc_jp iso2022_jp shift_jis euc_kr".split())
+
+
 def _decode(raw: bytes, content_type: str = "") -> str:
     """A page's bytes as text. UTF-8 goes first, whatever the page declares: a page sent by the browser is
     always stored as UTF-8, while its own <meta charset> may be missing (X) or name the encoding it had on
@@ -276,14 +349,16 @@ def _decode(raw: bytes, content_type: str = "") -> str:
     if m := re.search(rb"(?:charset|encoding)\s*=\s*[\"']?([\w.:-]+)", raw[:5000], re.IGNORECASE):
         declared.append(m.group(1).decode("ascii", "replace"))
     for name in declared:
-        if name.lower() in ("utf-8", "utf8"):  # with a few broken characters in it
-            return raw.decode("utf-8", "replace")
-        if name.lower() in ("iso-8859-1", "latin-1", "latin1", "us-ascii"):  # browsers read these as cp1252
-            break
         try:
-            return raw.decode(name, "replace")
+            known = codecs.lookup(name).name  # one name for all its spellings
         except (LookupError, ValueError):
             continue
+        if known in ("utf-8", "utf-8-sig"):  # with a few broken characters in it
+            return raw.decode(known, "replace")
+        if known in ("iso8859-1", "ascii"):  # browsers read these as cp1252
+            break
+        if known in WEB_ENCODINGS:
+            return raw.decode(known, "replace")
     return raw.decode("cp1252", "replace")
 
 
@@ -383,9 +458,45 @@ def _junk_image(url: str) -> bool:
     return any(h in where for h in AD_HOSTS) or bool(TRACKER_PATH.search(parts.path))
 
 
-def _store_image(data: bytes, folder: Path, n: int) -> tuple[str, int, int] | None:
-    """Save an image in a format the PDF layout can use: (file name, width, height) in pixels,
-    or None for something that isn't a usable picture (too small, or not an image at all)."""
+def _dimensions(data: bytes) -> tuple[int, int] | None:
+    """The width and height an image file says it has, without opening the picture itself. None if it
+    isn't an image Pillow knows (an SVG, or no image at all)."""
+    try:
+        with Image.open(io.BytesIO(data)) as im:
+            return im.size
+    except Image.DecompressionBombError:
+        return MAX_IMAGE_PIXELS, MAX_IMAGE_PIXELS
+    except Exception:  # noqa: BLE001 - Pillow's readers raise all kinds of errors for broken files
+        return None
+
+
+def _draw_svg(data: bytes, until: float = math.inf) -> bytes | None:
+    """An SVG (chart, diagram) as a PNG at twice its size, drawn in a process of its own (drawsvg.py). None
+    if it can't be drawn, is too large, or takes longer than SVG_SECONDS."""
+    seconds = min(SVG_SECONDS, until - time.monotonic())
+    if seconds <= 0:
+        return None
+    try:
+        done = subprocess.run([sys.executable, "-I", str(Path(__file__).with_name("drawsvg.py")),
+                               str(MAX_IMAGE_PIXELS), str(MAX_IMAGE_BYTES)],
+                              input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=seconds, check=False)
+    except subprocess.TimeoutExpired:
+        return None
+    return done.stdout if done.returncode == 0 and done.stdout.startswith(b"\x89PNG") else None
+
+
+def _store_image(data: bytes, folder: Path, n: int, until: float = math.inf) -> tuple[str, int, int] | None:
+    """Save an image in a format the PDF layout can use: (file name, width, height) in pixels, or None
+    for something that isn't a usable picture (too small, too large, or not an image at all)."""
+    size = _dimensions(data)
+    if size is not None and size[0] * size[1] > MAX_IMAGE_PIXELS:
+        log.info("Image left out (too many pixels: %d x %d)", *size)
+        return None
+    if size is None:
+        data = _draw_svg(data, until) if b"<svg" in data[:2000] else None
+        if data is None:
+            log.info("Image left out (format not supported)")
+            return None
     try:
         pix = pymupdf.Pixmap(data)
         ext = "jpg" if data[:3] == b"\xff\xd8\xff" else "png"
@@ -394,20 +505,15 @@ def _store_image(data: bytes, folder: Path, n: int) -> tuple[str, int, int] | No
                 pix = pymupdf.Pixmap(pymupdf.csRGB, pix)
             data = pix.tobytes("png")
     except Exception:  # noqa: BLE001 - MuPDF raises its own error classes for unreadable images
-        try:
-            if b"<svg" in data[:2000]:  # SVG (charts, diagrams): draw it at twice its size
-                with pymupdf.open(stream=data, filetype="svg") as svg:
-                    pix = svg[0].get_pixmap(dpi=144, alpha=False)
-                ext, data = "png", pix.tobytes("png")
-            else:  # WebP, AVIF: MuPDF can't read them, Pillow can
-                with Image.open(io.BytesIO(data)) as im:
-                    im.seek(0)  # the first frame of an animation
-                    photo = im.mode not in ("RGBA", "LA", "P")
-                    im = im.convert("RGB" if photo else "RGBA")
-                    out = io.BytesIO()
-                    im.save(out, "JPEG" if photo else "PNG", quality=88)
-                ext, data = ("jpg" if photo else "png"), out.getvalue()
-                pix = pymupdf.Pixmap(data)
+        try:  # WebP, AVIF: MuPDF can't read them, Pillow can
+            with Image.open(io.BytesIO(data)) as im:
+                im.seek(0)  # the first frame of an animation
+                photo = im.mode not in ("RGBA", "LA", "P")
+                im = im.convert("RGB" if photo else "RGBA")
+                out = io.BytesIO()
+                im.save(out, "JPEG" if photo else "PNG", quality=88)
+            ext, data = ("jpg" if photo else "png"), out.getvalue()
+            pix = pymupdf.Pixmap(data)
         except Exception:  # noqa: BLE001
             log.info("Image left out (format not supported: %r)", data[:16])
             return None
@@ -432,9 +538,10 @@ def _origin(url: str) -> str:
     return f"{parts.scheme}://{parts.netloc}/"
 
 
-def save_images(page: Page, fetcher: Fetcher, folder: Path) -> str:
+def save_images(page: Page, fetcher: Fetcher, folder: Path, room: Room | None = None) -> str:
     """Download the article's images into `folder` and point the article at them. Ads, trackers,
-    icons and repeats are left out. Returns the article HTML to lay out."""
+    icons and repeats are left out. Returns the article HTML to lay out. StorageFull if they don't fit
+    in `room`."""
     folder.mkdir(parents=True, exist_ok=True)
     for old in folder.iterdir():
         old.unlink()
@@ -460,8 +567,10 @@ def save_images(page: Page, fetcher: Fetcher, folder: Path) -> str:
         digest = hashlib.sha256(data).hexdigest()
         if digest in hashes:
             return None
-        stored = _store_image(data, folder, n)
+        stored = _store_image(data, folder, n, fetcher.until)
         if stored:
+            if room is not None:
+                room.take((folder / stored[0]).stat().st_size)
             hashes.add(digest)
             n += 1
             seen[src] = stored
@@ -541,9 +650,14 @@ def _outline_levels(toc: list[list]) -> list[list]:
     return out
 
 
-def _lay_out(html: str, images: Path) -> tuple[bytes, list[list]] | None:
+def _check_time(until: float) -> None:
+    if time.monotonic() >= until:
+        raise ValueError("This page took too long to lay out as a PDF")
+
+
+def _lay_out(html: str, images: Path, until: float = math.inf) -> tuple[bytes, list[list]] | None:
     """The HTML as a PDF, with its headings as [level, text, page number]; None if it ran past
-    MAX_PDF_PAGES, which happens when something in it doesn't fit on a page."""
+    MAX_PDF_PAGES, which happens when something in it doesn't fit on a page. ValueError after `until`."""
     story = pymupdf.Story(html=html, user_css=CSS, archive=pymupdf.Archive(str(images)))
     headings: list[list] = []
     page_no = 0
@@ -558,6 +672,7 @@ def _lay_out(html: str, images: Path) -> tuple[bytes, list[list]] | None:
     while more:
         if page_no >= MAX_PDF_PAGES:
             return None
+        _check_time(until)
         device = writer.begin_page(pymupdf.Rect(0, 0, PAGE_W, PAGE_H))
         more, _ = story.place(pymupdf.Rect(MARGIN, MARGIN, PAGE_W - MARGIN, PAGE_H - MARGIN))
         story.element_positions(heading, {})
@@ -568,13 +683,14 @@ def _lay_out(html: str, images: Path) -> tuple[bytes, list[list]] | None:
     return buf.getvalue(), headings
 
 
-def _table_fits(table, images: Path) -> bool:
+def _table_fits(table, images: Path, until: float = math.inf) -> bool:
     """Whether a table can be laid out with all of it on the page. MuPDF lets a table that is too wide
     run off the page, and can't split a row over two pages: a row taller than a page never gets placed."""
     html = lxml.html.tostring(table, encoding="unicode", with_tail=False)
     story = pymupdf.Story(html=html, user_css=CSS, archive=pymupdf.Archive(str(images)))
     device = pymupdf.DocumentWriter(io.BytesIO()).begin_page(pymupdf.Rect(0, 0, PAGE_W, PAGE_H))
     for _ in range(MAX_PDF_PAGES):
+        _check_time(until)
         more, filled = story.place(pymupdf.Rect(MARGIN, MARGIN, PAGE_W - MARGIN, PAGE_H - MARGIN))
         if pymupdf.Rect(filled).x1 > PAGE_W - MARGIN + 1:
             return False
@@ -584,17 +700,17 @@ def _table_fits(table, images: Path) -> bool:
     return False
 
 
-def _fit_tables(html: str, images: Path) -> str:
+def _fit_tables(html: str, images: Path, until: float = math.inf) -> str:
     """Make every table fit on the page: in smaller print if that is enough, and otherwise written
     out as text, row by row, each cell after the header of its column."""
     if "<table" not in html:
         return html
     doc = lxml.html.document_fromstring(html)
     for table in doc.xpath("//table[not(ancestor::table)]"):
-        if _table_fits(table, images):
+        if _table_fits(table, images, until):
             continue
         table.set("class", "small")
-        if _table_fits(table, images):
+        if _table_fits(table, images, until):
             continue
         rows = [[cell for cell in row if cell.tag in ("td", "th")]
                 for row in table.iter("tr") if next(row.iterancestors("table")) is table]
@@ -632,7 +748,8 @@ def render_pdf(page: Page, body_html: str, images: Path, saved: str) -> bytes:
             + _demote_long_headings(_first_h1(body_html, page.title)))
     html = EMOJI.sub("", html)
     images.mkdir(parents=True, exist_ok=True)
-    laid_out = _lay_out(_fit_tables(html, images), images)
+    until = time.monotonic() + LAYOUT_SECONDS
+    laid_out = _lay_out(_fit_tables(html, images, until), images, until)
     if laid_out is None:
         raise ValueError(f"This page could not be laid out as a PDF (it ran past {MAX_PDF_PAGES} pages)")
     pdf, headings = laid_out
@@ -719,9 +836,10 @@ def _failed_entry(conn: db.Connection, url: str):
     return None
 
 
-def capture(conn: db.Connection, article_id: int) -> None:
+def capture(conn: db.Connection, article_id: int, room: Room | None = None) -> None:
     """Fetch (if needed), clean and lay out a web page; stores the PDF and what was read from the page.
-    A link to a PDF file simply adds that PDF."""
+    A link to a PDF file simply adds that PDF. StorageFull if there isn't enough `room` for all of it."""
+    room = room or Room([], None)
     art = conn.execute("SELECT * FROM articles WHERE id = ?", (article_id,)).fetchone()
     folder = web_dir(conn, art["web_id"])
     folder.mkdir(parents=True, exist_ok=True)
@@ -732,15 +850,24 @@ def capture(conn: db.Connection, article_id: int) -> None:
             data, url, ctype = fetcher.get(url, "text/html,application/xhtml+xml,application/pdf;q=0.9,*/*;q=0.8",
                                            MAX_PAGE_BYTES)
             if data.startswith(b"%PDF"):
+                room.take(len(data))
                 _became_pdf(conn, art, data, url)
                 return
             if "html" not in ctype and "xml" not in ctype and not data.lstrip()[:1] == b"<":
                 raise FetchError(f"That address is not a web page ({ctype.split(';')[0] or 'unknown type'})")
-            raw_path.write_text(_decode(data, ctype), encoding="utf-8")
+            data = _decode(data, ctype).encode("utf-8", "replace")  # can be three times as large as what was sent
+            if len(data) > MAX_PAGE_BYTES:
+                raise ValueError(f"The page is larger than {MAX_PAGE_BYTES // 1_000_000} MB")
+            room.take(len(data))
+            raw_path.write_bytes(data)
         page = extract(raw_path.read_bytes(), url)
-        body = save_images(page, fetcher, folder / "images")
-    saved = (art["added_at"] or db.now())[:10]
-    pdf = render_pdf(page, body, folder / "images", saved)
+        try:
+            body = save_images(page, fetcher, folder / "images", room)
+            pdf = render_pdf(page, body, folder / "images", (art["added_at"] or db.now())[:10])
+            room.take(len(pdf))
+        except StorageFull:
+            shutil.rmtree(folder / "images", ignore_errors=True)
+            raise
     sha = hashlib.sha256(pdf).hexdigest()
     path = pdf_path(conn, sha)
     path.parent.mkdir(parents=True, exist_ok=True)

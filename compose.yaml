@@ -7,6 +7,7 @@ services:
     build: .
     image: articledb
     restart: unless-stopped
+    mem_limit: ${APP_MEMORY:-4g}  # if something gets past the other limits, only the app restarts
     environment:
       ARTICLEDB_PUBLIC_URL: ${PUBLIC_URL:?Set PUBLIC_URL in .env}
       ARTICLEDB_OLLAMA_URL: http://ollama:11434
